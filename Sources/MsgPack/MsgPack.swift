@@ -19,10 +19,29 @@ public enum MsgPack: Sendable {
         return out
     }
 
-    /// Decode a MessagePack-encoded `Bytes` payload into a ``MsgPackValue``.
+    /// The nesting limit that ``decode(_:)`` applies: 128 levels of arrays
+    /// and maps (RFC-0055).
+    public static let defaultMaxDepth = 128
+
+    /// Decode a MessagePack-encoded `Bytes` payload into a ``MsgPackValue``,
+    /// allowing at most ``defaultMaxDepth`` levels of nested arrays and maps.
+    ///
+    /// Deeper input throws ``MsgPackError/nestingTooDeep(offset:)`` instead of
+    /// exhausting the stack, and an array or map count larger than the
+    /// remaining input throws ``MsgPackError/truncated(needed:available:)``
+    /// before anything is allocated.
     public static func decode(_ bytes: Bytes) throws(MsgPackError) -> MsgPackValue {
+        try decode(bytes, maxDepth: defaultMaxDepth)
+    }
+
+    /// Decode a MessagePack-encoded `Bytes` payload into a ``MsgPackValue``,
+    /// allowing at most `maxDepth` levels of nested arrays and maps.
+    ///
+    /// The decoder recurses once per level, so keep `maxDepth` well within the
+    /// thread's stack; a few thousand is safe on default stacks.
+    public static func decode(_ bytes: Bytes, maxDepth: Int) throws(MsgPackError) -> MsgPackValue {
         var cursor = 0
-        let value = try Decoder.decode(bytes, cursor: &cursor)
+        let value = try Decoder.decode(bytes, cursor: &cursor, depth: 0, maxDepth: maxDepth)
         if cursor != bytes.count {
             throw .trailingBytes(consumed: cursor, total: bytes.count)
         }

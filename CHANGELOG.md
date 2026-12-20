@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Security
+- `MsgPack.decode` limits nesting to `MsgPack.defaultMaxDepth` (128) levels of arrays and maps (RFC-0055). Before, the decoder recursed once per level with no limit, so 200 KB of `0x91` crashed the process with a stack overflow. Deeper input now throws `MsgPackError.nestingTooDeep(offset:)`.
+- A declared array or map count larger than the remaining input now throws `truncated` before anything is allocated. Before, a 5-byte header (`DD FF FF FF FF` or `DF FF FF FF FF`) made the decoder reserve 2^32 elements and abort.
+
+### Added
+- `MsgPack.decode(_:maxDepth:)` and `MsgPack.defaultMaxDepth`.
+- `MsgPackError.nestingTooDeep(offset:)`. **Source-breaking** for an exhaustive `switch` over `MsgPackError`: add the case or a `default:`. `MsgPackError` is now documented as non-frozen.
+
 ## [0.3.0] - 2026-12-20
 
 ### Changed
