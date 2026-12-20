@@ -9,23 +9,51 @@ enum Decoder {
     static func decode(
         _ bytes: Bytes, cursor: inout Int, depth: Int, maxDepth: Int
     ) throws(MsgPackError) -> MsgPackValue {
+        // Only containers recurse, so this function handles them and keeps
+        // its stack frame small: in a debug build the full format switch
+        // takes several KiB per call, and 128 levels of it overflowed a
+        // 512 KiB secondary-thread stack. Everything else is a leaf.
         let start = cursor
         let format = try readByte(bytes, cursor: &cursor)
+        let count: Int
+        let isMap: Bool
+        switch format {
+        case 0x80...0x8F:  // fixmap
+            count = Int(format & 0x0F)
+            isMap = true
+        case 0x90...0x9F:  // fixarray
+            count = Int(format & 0x0F)
+            isMap = false
+        case 0xDC:  // array 16
+            count = Int(try readBE16(bytes, cursor: &cursor))
+            isMap = false
+        case 0xDD:  // array 32
+            count = Int(try readBE32(bytes, cursor: &cursor))
+            isMap = false
+        case 0xDE:  // map 16
+            count = Int(try readBE16(bytes, cursor: &cursor))
+            isMap = true
+        case 0xDF:  // map 32
+            count = Int(try readBE32(bytes, cursor: &cursor))
+            isMap = true
+        default:
+            return try decodeLeaf(format, bytes, cursor: &cursor)
+        }
+        if isMap {
+            return try decodeMap(bytes, cursor: &cursor, count: count, start: start, depth: depth, maxDepth: maxDepth)
+        }
+        return try decodeArray(bytes, cursor: &cursor, count: count, start: start, depth: depth, maxDepth: maxDepth)
+    }
 
+    /// Decodes every format that is not an array or a map.
+    @inline(never)
+    private static func decodeLeaf(
+        _ format: UInt8, _ bytes: Bytes, cursor: inout Int
+    ) throws(MsgPackError) -> MsgPackValue {
         switch format {
         // positive fixint 0x00..0x7F
         case 0x00...0x7F:
             return .uint(UInt64(format))
-
-        // fixmap 0x80..0x8F
-        case 0x80...0x8F:
-            let n = Int(format & 0x0F)
-            return try decodeMap(bytes, cursor: &cursor, count: n, start: start, depth: depth, maxDepth: maxDepth)
-
-        // fixarray 0x90..0x9F
-        case 0x90...0x9F:
-            let n = Int(format & 0x0F)
-            return try decodeArray(bytes, cursor: &cursor, count: n, start: start, depth: depth, maxDepth: maxDepth)
 
         // fixstr 0xA0..0xBF
         case 0xA0...0xBF:
@@ -116,29 +144,12 @@ enum Decoder {
             let n = Int(try readBE32(bytes, cursor: &cursor))
             return try decodeString(bytes, cursor: &cursor, length: n)
 
-        // array 16/32
-        case 0xDC:
-            let n = Int(try readBE16(bytes, cursor: &cursor))
-            return try decodeArray(bytes, cursor: &cursor, count: n, start: start, depth: depth, maxDepth: maxDepth)
-        case 0xDD:
-            let n = Int(try readBE32(bytes, cursor: &cursor))
-            return try decodeArray(bytes, cursor: &cursor, count: n, start: start, depth: depth, maxDepth: maxDepth)
-
-        // map 16/32
-        case 0xDE:
-            let n = Int(try readBE16(bytes, cursor: &cursor))
-            return try decodeMap(bytes, cursor: &cursor, count: n, start: start, depth: depth, maxDepth: maxDepth)
-        case 0xDF:
-            let n = Int(try readBE32(bytes, cursor: &cursor))
-            return try decodeMap(bytes, cursor: &cursor, count: n, start: start, depth: depth, maxDepth: maxDepth)
-
         // negative fixint 0xE0..0xFF (-32..-1)
         case 0xE0...0xFF:
             return .int(Int64(Int8(bitPattern: format)))
 
         default:
-            // The switch is exhaustive over UInt8; this branch is unreachable
-            // but kept for clarity if ranges are ever modified.
+            // Arrays and maps are handled by `decode`; nothing else is left.
             throw .reservedFormatByte
         }
     }
