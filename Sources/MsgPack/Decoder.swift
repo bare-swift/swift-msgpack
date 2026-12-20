@@ -6,7 +6,10 @@ import Bytes
 /// MessagePack decoder. Recursive descent over the format-byte ladder per
 /// the spec. All multi-byte integer fields on the wire are big-endian.
 enum Decoder {
-    static func decode(_ bytes: Bytes, cursor: inout Int) throws(MsgPackError) -> MsgPackValue {
+    static func decode(
+        _ bytes: Bytes, cursor: inout Int, depth: Int, maxDepth: Int
+    ) throws(MsgPackError) -> MsgPackValue {
+        let start = cursor
         let format = try readByte(bytes, cursor: &cursor)
 
         switch format {
@@ -17,12 +20,12 @@ enum Decoder {
         // fixmap 0x80..0x8F
         case 0x80...0x8F:
             let n = Int(format & 0x0F)
-            return try decodeMap(bytes, cursor: &cursor, count: n)
+            return try decodeMap(bytes, cursor: &cursor, count: n, start: start, depth: depth, maxDepth: maxDepth)
 
         // fixarray 0x90..0x9F
         case 0x90...0x9F:
             let n = Int(format & 0x0F)
-            return try decodeArray(bytes, cursor: &cursor, count: n)
+            return try decodeArray(bytes, cursor: &cursor, count: n, start: start, depth: depth, maxDepth: maxDepth)
 
         // fixstr 0xA0..0xBF
         case 0xA0...0xBF:
@@ -116,18 +119,18 @@ enum Decoder {
         // array 16/32
         case 0xDC:
             let n = Int(try readBE16(bytes, cursor: &cursor))
-            return try decodeArray(bytes, cursor: &cursor, count: n)
+            return try decodeArray(bytes, cursor: &cursor, count: n, start: start, depth: depth, maxDepth: maxDepth)
         case 0xDD:
             let n = Int(try readBE32(bytes, cursor: &cursor))
-            return try decodeArray(bytes, cursor: &cursor, count: n)
+            return try decodeArray(bytes, cursor: &cursor, count: n, start: start, depth: depth, maxDepth: maxDepth)
 
         // map 16/32
         case 0xDE:
             let n = Int(try readBE16(bytes, cursor: &cursor))
-            return try decodeMap(bytes, cursor: &cursor, count: n)
+            return try decodeMap(bytes, cursor: &cursor, count: n, start: start, depth: depth, maxDepth: maxDepth)
         case 0xDF:
             let n = Int(try readBE32(bytes, cursor: &cursor))
-            return try decodeMap(bytes, cursor: &cursor, count: n)
+            return try decodeMap(bytes, cursor: &cursor, count: n, start: start, depth: depth, maxDepth: maxDepth)
 
         // negative fixint 0xE0..0xFF (-32..-1)
         case 0xE0...0xFF:
@@ -142,21 +145,45 @@ enum Decoder {
 
     // MARK: - Container helpers
 
-    private static func decodeArray(_ bytes: Bytes, cursor: inout Int, count: Int) throws(MsgPackError) -> MsgPackValue {
+    /// Throws unless the container starting at `start` may open one level
+    /// below `depth`, and unless `count` items of at least `bytesPerItem`
+    /// bytes each fit in the rest of the input. The second check keeps a
+    /// five-byte header from reserving room for 2^32 elements.
+    private static func checkContainer(
+        _ bytes: Bytes, cursor: Int, count: Int, bytesPerItem: Int, start: Int, depth: Int, maxDepth: Int
+    ) throws(MsgPackError) {
+        guard depth < maxDepth else {
+            throw .nestingTooDeep(offset: start)
+        }
+        let available = bytes.count - cursor
+        guard count <= available / bytesPerItem else {
+            throw .truncated(needed: count * bytesPerItem, available: available)
+        }
+    }
+
+    private static func decodeArray(
+        _ bytes: Bytes, cursor: inout Int, count: Int, start: Int, depth: Int, maxDepth: Int
+    ) throws(MsgPackError) -> MsgPackValue {
+        try checkContainer(
+            bytes, cursor: cursor, count: count, bytesPerItem: 1, start: start, depth: depth, maxDepth: maxDepth)
         var items: [MsgPackValue] = []
         items.reserveCapacity(count)
         for _ in 0..<count {
-            items.append(try decode(bytes, cursor: &cursor))
+            items.append(try decode(bytes, cursor: &cursor, depth: depth + 1, maxDepth: maxDepth))
         }
         return .array(items)
     }
 
-    private static func decodeMap(_ bytes: Bytes, cursor: inout Int, count: Int) throws(MsgPackError) -> MsgPackValue {
+    private static func decodeMap(
+        _ bytes: Bytes, cursor: inout Int, count: Int, start: Int, depth: Int, maxDepth: Int
+    ) throws(MsgPackError) -> MsgPackValue {
+        try checkContainer(
+            bytes, cursor: cursor, count: count, bytesPerItem: 2, start: start, depth: depth, maxDepth: maxDepth)
         var entries: [MsgPackValue.MapEntry] = []
         entries.reserveCapacity(count)
         for _ in 0..<count {
-            let key = try decode(bytes, cursor: &cursor)
-            let value = try decode(bytes, cursor: &cursor)
+            let key = try decode(bytes, cursor: &cursor, depth: depth + 1, maxDepth: maxDepth)
+            let value = try decode(bytes, cursor: &cursor, depth: depth + 1, maxDepth: maxDepth)
             entries.append(.init(key: key, value: value))
         }
         return .map(entries)
@@ -279,7 +306,7 @@ enum Decoder {
     }
 
     private static func readBytes(_ bytes: Bytes, cursor: inout Int, length: Int) throws(MsgPackError) -> Bytes {
-        guard cursor + length <= bytes.count else {
+        guard length <= bytes.count - cursor else {
             throw .truncated(needed: length, available: bytes.count - cursor)
         }
         var out = Bytes(reservingCapacity: length)
